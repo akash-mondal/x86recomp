@@ -1107,6 +1107,9 @@ int OcclusionChecks(Gpu& g) {
 
 int main() {
   @autoreleasepool {
+    // Each frame's light as shaded (the light kept over frames blends the
+    // last frames' in: not what these judge pixel by pixel).
+    setenv("RECOMP_RT_MANY_TEMPORAL", "0", 1);
     int failures = CpuChecks();
     Gpu g;
     if (!g.dev || !RtSupported(g.dev)) {

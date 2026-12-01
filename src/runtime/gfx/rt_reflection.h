@@ -76,8 +76,9 @@
 //
 // Limits: hits are lit by the one light and the ambient term only (no
 // light volumes: at night they come out dark); hits are shaded with the
-// triangle's flat normal (faceted); no rough reflections (no blur, no
-// denoiser): pixels blurrier than kRtReflectionMaxBlur keep the game's;
+// triangle's flat normal (faceted); rough reflections are one mirror ray
+// blurred on the screen by the lobe (no denoiser); pixels blurrier than
+// kRtReflectionRoughMaxBlur keep the game's;
 // captured meshes are a frame behind where the snapshot carries them, and
 // their UVs are gathered on the CPU every frame.
 
@@ -102,6 +103,10 @@ namespace recomp::gfx {
 // half is FidelityFX's roughness cutoff (0.22) on a game whose blur spans
 // four mip levels of its map.
 inline constexpr float kRtReflectionMaxBlur = 0.5f;
+// With rough reflections (on unless RECOMP_RT_REFL_ROUGH=0): pixels up to
+// this blur are traced too and their reflections blurred by their lobe
+// (RtReflector::Encode's rough pass), dry roads and pavements among them.
+inline constexpr float kRtReflectionRoughMaxBlur = 0.97f;
 // The cosine a ray keeps at least with the surface it leaves (straightened
 // to it): about a degree above it.
 inline constexpr float kRtReflectionGraze = 0.02f;
@@ -175,7 +180,7 @@ struct RtReflectionParams {
   uint32_t sparse_all = 0;
   uint32_t pad2[2] = {};
 };
-static_assert(sizeof(RtReflectionParams) == 336, "kRtReflectionMsl's RtReflectionParams");
+static_assert(sizeof(RtReflectionParams) == 352, "kRtReflectionMsl's RtReflectionParams");
 
 // The bounce's parameters (MSL: RtBounceParams).
 inline constexpr uint32_t kRtBounceBlock = 4;
@@ -409,6 +414,9 @@ class RtReflector {
   // without.
   id<MTLTexture> FlagsFor(id<MTLTexture> out) const;
   id<MTLTexture> flags_none_ = nil;
+  // The rough pass (Encode's last) and its copy of an output, kept with it.
+  id<MTLComputePipelineState> rough_pipe_[2] = {};
+  id<MTLTexture> RoughFor(id<MTLTexture> out) const;
   id<MTLIntersectionFunctionTable> table_[2] = {};  // trace_pipe_'s
   id<MTLComputePipelineState> args_pipe_ = nil, view_pipe_ = nil;
   id<MTLTexture> miss_ = nil, bounce_none_ = nil;

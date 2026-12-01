@@ -1458,6 +1458,9 @@ int main() {
     // against the reflections' snapshot (its half-resolution form has its own
     // checks, rt_shadow_test).
     setenv("RECOMP_RT_SHADOW_FULL", "1", 1);
+    // The cutoff and the mirror's outputs as traced (no rough pass: its
+    // blur of rough surfaces is not what these judge).
+    setenv("RECOMP_RT_REFL_ROUGH", "0", 1);
     int failures = CpuChecks();
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!RtSupported(dev)) {

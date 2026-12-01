@@ -240,11 +240,11 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
                    (unsigned long)color);
       return false;
     }
-    MTLTextureUsage reactive_usage;
-    if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, *))
-      reactive_usage = sc.reactiveMaskTextureUsage;
-    else
-      reactive_usage = sc.reactiveTextureUsage;
+    MTLTextureUsage reactive_usage = sc.reactiveTextureUsage;
+#if defined(__MAC_27_0) || defined(__IPHONE_27_0) || defined(__TVOS_27_0)
+    // Only SDKs 27 and newer declare it (the 26.x Command Line Tools do not).
+    if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, *)) reactive_usage = sc.reactiveMaskTextureUsage;
+#endif
     const MTLTextureUsage rw = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
     motion_ = PrivateTexture(dev_, MTLPixelFormatRG16Float, w, h,
                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.motionTextureUsage);

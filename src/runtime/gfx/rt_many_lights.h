@@ -248,6 +248,18 @@ class RtManyLights {
   // additions add nothing otherwise (no lights this frame).
   mutable bool shaded_ = false;
   mutable id<MTLTexture> flags_ = nil;
+  // The light kept over frames (EncodeTemporal, after the shading): two
+  // accumulations in turn (RGBA16Float), the one last written what the
+  // additions read (shown_; lit_ without it), and the last frame's camera.
+  void EncodeTemporal(id<MTLCommandBuffer> cmd, const RtShadowParams& p, const RtManyParams& mp, id<MTLTexture> depth,
+                      bool depth_tex) const;
+  id<MTLTexture> Shown() const { return shown_ ? shown_ : lit_; }
+  id<MTLComputePipelineState> temporal_depth_pipe_ = nil, temporal_color_pipe_ = nil;
+  mutable id<MTLTexture> acc_[2] = {nil, nil}, shown_ = nil;
+  mutable int acc_cur_ = 0;
+  mutable bool acc_ok_ = false, prev_clip_ok_ = false;
+  mutable double prev_clip_[16] = {}, prev_eye_[3] = {};
+  mutable float prev_jitter_[2] = {};
   struct Slot {
     id<MTLBuffer> lights = nil, heads = nil, index = nil;
   };

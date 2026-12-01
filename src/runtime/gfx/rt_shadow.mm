@@ -3,6 +3,7 @@
 #import "runtime/gfx/rt_shadow.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,8 @@ struct RtShadowParams {
   uint frame;             // with a cone: the frame's number
   uint normals;           // 1: the surface's normal from the normal texture (xyz as unorm)
   float min_slope;        // the light step's N.L floor
+  float lamp_size;        // a local light's radius for soft shadows (0: a point)
+  float pad0, pad1, pad2;
 };
 struct RtLightParams {
   float4 position;        // xyz relative to eye; w 1 / radius^2
@@ -206,15 +209,35 @@ float2 rt_pixel_hash(uint2 c) {
   h ^= h >> 16;
   return float2(float(h & 0xFFFFu), float(h >> 16)) / 65536.0;
 }
-float3 rt_cone_dir(float3 l, float cone, uint2 c, uint frame) {
+// A direction within the cone of half-angle `cone` about l: sample k of the
+// frame's kRtSunSamples (Halton points, each pixel's set offset by its
+// hash, another set every frame).
+constant uint kRtSunSamples = 8u;
+float3 rt_cone_dir(float3 l, float cone, uint2 c, uint frame, uint k = 0u) {
   if (!(cone > 0.0)) return l;
-  const float2 u = fract(float2(rt_halton(frame % 64u + 1u, 2u), rt_halton(frame % 64u + 1u, 3u)) + rt_pixel_hash(c));
+  const uint i = (frame * kRtSunSamples + k) % 256u + 1u;
+  const float2 u = fract(float2(rt_halton(i, 2u), rt_halton(i, 3u)) + rt_pixel_hash(c));
   // Uniform over the cap: cos of the angle from l uniform in [cos(cone), 1].
   const float ca = 1.0 - u.x * (1.0 - cos(cone)), sa = sqrt(max(0.0, 1.0 - ca * ca));
   const float phi = 6.28318530718 * u.y;
   const float3 a = abs(l.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
   const float3 t = normalize(cross(l, a)), b = cross(l, t);
   return normalize(ca * l + sa * (cos(phi) * t + sin(phi) * b));
+}
+// A point of a lamp's ball of radius `size` about `pos` as seen from q (a
+// disc across the way to it): sample k of the frame's kRtLampSamples,
+// other points each frame, so a local light's shadow softens with the
+// distance from what casts it.
+constant uint kRtLampSamples = 4u;
+float3 rt_lamp_point(float3 pos, float3 q, float size, uint2 c, uint frame, uint k = 0u) {
+  if (!(size > 0.0)) return pos;
+  const uint i = (frame * kRtLampSamples + k) % 256u + 1u;
+  const float2 u = fract(float2(rt_halton(i, 2u), rt_halton(i, 3u)) + rt_pixel_hash(c + uint2(17u, 59u)));
+  const float3 l = normalize(pos - q);
+  const float3 a = abs(l.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+  const float3 t = normalize(cross(l, a)), b = cross(l, t);
+  const float r = size * sqrt(u.x), phi = 6.28318530718 * u.y;
+  return pos + r * (cos(phi) * t + sin(phi) * b);
 }
 float rt_depth(depth2d<float, access::read> t, uint2 c) { return t.read(c); }
 float rt_depth(texture2d<float, access::read> t, uint2 c) { return t.read(c).r; }
@@ -333,7 +356,7 @@ uint rt_shadow_ray(D t, texture2d<float, access::read> normals, constant RtShado
   if (lp.local != 0u) {
     // From the ray's start to the light, less the lamp's gap: nothing in
     // between, lit (untraced, counted).
-    const float3 to = lp.position.xyz - start;
+    const float3 to = rt_lamp_point(lp.position.xyz, q, p.lamp_size, gid, p.frame) - start;
     const float d = length(to);
     tmax = d - lp.lamp_gap;
     if (!(tmax > 0.0)) return 3u;
@@ -381,6 +404,33 @@ half rt_shadow(D t, texture2d<float, access::read> normals, instance_acceleratio
   traced = true;
   const uint fixed = RT_MASK_OPAQUE | RT_MASK_CUT, moving = RT_MASK_CAPTURED_OPAQUE | RT_MASK_CAPTURED_CUT;
   ray rc(r.origin, l, min(dist * p.captured_gap, tmax), tmax);
+  if (p.diag == 0u && lp.local != 0u && p.lamp_size > 0.0) {
+    // The lamp's ball: the share of kRtLampSamples rays across it that get
+    // through, each from the ray's start to its point less the lamp's gap.
+    uint lit = 0u;
+    for (uint k = 0u; k < kRtLampSamples; k++) {
+      const float3 to = rt_lamp_point(lp.position.xyz, sr.q, p.lamp_size, gid, p.frame, k) - start;
+      const float d = length(to), tk = d - lp.lamp_gap;
+      lit += tk > 0.0 && rt_shadow_blocked(scene, table, r.origin, to / d, tk, min(rc.min_distance, tk), world, normalize(sr.q),
+                                           materials, info, again)
+                 ? 0u
+                 : 1u;
+    }
+    return half(float(lit) / float(kRtLampSamples));
+  }
+  if (p.diag == 0u && lp.local == 0u && p.cone > 0.0) {
+    // The sun's disc: the share of kRtSunSamples rays across it that get
+    // through (soft shadows without one ray's noise).
+    uint lit = 0u;
+    for (uint k = 0u; k < kRtSunSamples; k++) {
+      const float3 lk = rt_cone_dir(p.light.xyz, p.cone, gid, p.frame, k);
+      lit += rt_shadow_blocked(scene, table, r.origin, lk, tmax, rc.min_distance, world, normalize(sr.q), materials, info,
+                               again)
+                 ? 0u
+                 : 1u;
+    }
+    return half(float(lit) / float(kRtSunSamples));
+  }
   if (p.diag == 0u)
     return rt_shadow_blocked(scene, table, r.origin, l, tmax, rc.min_distance, world, normalize(sr.q), materials, info,
                              again)
@@ -592,14 +642,20 @@ void rt_shadow_cast(D t, instance_acceleration_structure scene, RtShadowTable ta
       const uint2 gid =
           Turn ? min(rt_light_sample(tid, frame, stride, step), p.size - 1u) : min(tid * step, p.size - 1u);
       const float3 q = rt_point(p, int2(gid), rt_depth(t, gid));
-      const float3 l = rt_cone_dir(p.light.xyz, p.cone, gid, p.frame);
       const float tmax = sure ? min(p.light.w, float(o.w) - 2.0) : p.light.w;
       traced = true;
       const float gap = min(length(q) * p.captured_gap, tmax);
-      m = rt_shadow_blocked(scene, table, p.eye.xyz + q + float3(o.xyz), l, tmax, gap, p.eye.xyz + q, normalize(q),
-                            materials, info, again)
-              ? 0.0h
-              : 1.0h;
+      // The sun's disc: the share of the rays across it that get through.
+      const uint n = p.cone > 0.0 ? kRtSunSamples : 1u;
+      uint lit = 0u;
+      for (uint k = 0u; k < n; k++) {
+        const float3 l = rt_cone_dir(p.light.xyz, p.cone, gid, p.frame, k);
+        lit += rt_shadow_blocked(scene, table, p.eye.xyz + q + float3(o.xyz), l, tmax, gap, p.eye.xyz + q, normalize(q),
+                                 materials, info, again)
+                   ? 0u
+                   : 1u;
+      }
+      m = half(float(lit) / float(n));
     }
   }
   const uint rays = simd_sum(traced && !sure ? 1u : 0u), hits = simd_sum(traced && m < 0.5h ? 1u : 0u);
@@ -1130,7 +1186,29 @@ bool ShadowParams(const RtFrame& f, uint32_t w, uint32_t h, bool stored_reversed
   out->offset_pixels = kRtShadowOffsetPixels;
   out->offset_view = kRtShadowOffsetView;
   out->offset_world = kRtShadowOffsetWorld;
-  out->cone = 0.0f;  // hard
+  // The sun's size (RECOMP_RT_SUN_SOFTNESS: its angular radius in degrees,
+  // 0 hard; 0.35 by default, the real sun's 0.27): kRtSunSamples rays
+  // toward points of its disc, other points each frame, which the temporal
+  // anti-aliasing averages, so a shadow softens with the distance from what
+  // casts it.
+  static const float cone = [] {
+    const char* e = std::getenv("RECOMP_RT_SUN_SOFTNESS");
+    const float deg = e && *e ? std::clamp(float(std::atof(e)), 0.0f, 5.0f) : 0.35f;
+    return deg * 0.0174532925f;
+  }();
+  out->cone = cone;
+  // A lamp's size (RECOMP_RT_LAMP_SOFTNESS: its radius in metres, 0 a
+  // point; 0.15 by default): another point of it each frame.
+  static const float lamp = [] {
+    const char* e = std::getenv("RECOMP_RT_LAMP_SOFTNESS");
+    return e && *e ? std::clamp(float(std::atof(e)), 0.0f, 2.0f) : 0.15f;
+  }();
+  out->lamp_size = lamp;
+  // Each pass's own number (the cone's and the lamp's points move with it;
+  // the passes that number frames themselves write theirs after this).
+  static std::atomic<uint32_t> passes{0};
+  out->frame = passes.fetch_add(1, std::memory_order_relaxed);
+  out->pad[0] = out->pad[1] = out->pad[2] = 0.0f;
   out->min_slope = kRtShadowMinSlope;
   out->captured_gap = kRtShadowCapturedGap;
   for (int k = 0; k < 3; k++) eye_out[k] = eye[k];

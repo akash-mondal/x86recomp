@@ -960,6 +960,90 @@ kernel void rt_reflect_fill_color_cs(constant RtReflectionParams& p [[buffer(1)]
   rt_reflect_fill(depth, normal, surface, stencil, p, list, lay, out, dist, traced, counts, i);
 }
 
+// Rough reflections (RtReflector::Encode's last pass): one ray along the
+// mirror direction, then blurred on the screen as the surface's lobe
+// spreads it: the lobe's half-angle sqrt(2 / (e + 2)) (Blinn-Phong exponent
+// e, the wetness's included) at the hit's distance, over the point's from
+// the camera, the radius in pixels (at most kRtReflectRoughMax). 16 taps of
+// a Vogel disc, each kept only on the pixel's own surface (its point within
+// a few percent of the distance from the pixel's plane, its normal within
+// some 25 degrees), weighted by whether its ray hit. No noise: a fixed
+// pattern, the same every frame. Pixels sharp enough to be traced without
+// it (kRtReflectionMaxBlur) are left as they are. `src` a copy of `out`
+// before the pass.
+constant float kRtReflectRoughMax = 40.0;
+constant float kRtReflectSharpBlur = 0.5;  // kRtReflectionMaxBlur
+template <typename D>
+void rt_reflect_rough(D t, texture2d<float, access::read> normal, texture2d<float, access::read> surface,
+                      texture2d<float, access::read> stencil, constant RtReflectionParams& p,
+                      texture2d<half, access::read> src, texture2d<half, access::write> out,
+                      texture2d<float, access::read_write> dist, uint2 gid) {
+  constant RtShadowParams& g = p.geo;
+  if (gid.x >= g.size.x || gid.y >= g.size.y) return;
+  const half4 c = src.read(gid);
+  if (c.a <= 0.0h) return;
+  const float4 st = rt_gbuf(surface, gid, g.size);
+  const float gloss = st[p.gloss_channel & 3u];
+  float e = p.exponent_scale * gloss * gloss;
+  const float v = rt_depth(t, gid);
+  if (rt_sky(g, v)) return;
+  float3 n = rt_gbuf(normal, gid, g.size).xyz * 2.0 - 1.0;
+  if (length_squared(n) < 1e-8) return;
+  n = normalize(n);
+  if (p.wet_on != 0u && rt_gbuf(stencil, gid, g.size).r < 0.5 / 255.0) {
+    const float w = saturate(p.wet_slope * dot(n, p.up.xyz)) * p.wet;
+    e = max(e, mix(e, min(p.wet_gain * e, p.wet_max_exponent), w));
+  }
+  // (Sharp enough to have been traced without the rough pass: as it was.)
+  if (1.0 - saturate(e * p.blur_k) <= kRtReflectSharpBlur) return;
+  const float angle = sqrt(2.0 / (max(e, 0.0) + 2.0));
+  const float3 q = rt_point(g, int2(gid), v);
+  const float vd = max(length(q), 0.5);
+  const float hd = min(dist.read(gid).r, 60.0);
+  const float r = min(hd * angle / vd * float(g.size.y) * 0.6, kRtReflectRoughMax);
+  if (r < 1.0) return;
+  float3 rgb = float3(c.rgb) * float(c.a);
+  float a = float(c.a), k = 1.0;
+  for (uint i = 0u; i < 16u; i++) {
+    const float rr = r * sqrt((float(i) + 0.5) / 16.0), th = float(i) * 2.39996323;
+    const int2 u = int2(gid) + int2(round(rr * float2(cos(th), sin(th))));
+    if (!rt_inside(g, u)) continue;
+    const float vu = rt_depth(t, uint2(u));
+    if (rt_sky(g, vu)) continue;
+    const float3 qu = rt_point(g, u, vu);
+    if (abs(dot(qu - q, n)) > 0.03 * vd) continue;
+    const float3 nu = rt_gbuf(normal, uint2(u), g.size).xyz * 2.0 - 1.0;
+    if (dot(normalize(nu), n) < 0.9) continue;
+    const half4 o = src.read(uint2(u));
+    rgb += float3(o.rgb) * float(o.a);
+    a += float(o.a);
+    k += 1.0;
+  }
+  out.write(half4(half3(a > 0.0 ? rgb / a : float3(0.0)), half(a / k)), gid);
+}
+kernel void rt_reflect_rough_depth_cs(constant RtReflectionParams& p [[buffer(1)]],
+                                      depth2d<float, access::read> depth [[texture(0)]],
+                                      texture2d<float, access::read> normal [[texture(1)]],
+                                      texture2d<float, access::read> surface [[texture(2)]],
+                                      texture2d<float, access::read> stencil [[texture(3)]],
+                                      texture2d<half, access::write> out [[texture(4)]],
+                                      texture2d<float, access::read_write> dist [[texture(5)]],
+                                      texture2d<half, access::read> src [[texture(8)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+  rt_reflect_rough(depth, normal, surface, stencil, p, src, out, dist, gid);
+}
+kernel void rt_reflect_rough_color_cs(constant RtReflectionParams& p [[buffer(1)]],
+                                      texture2d<float, access::read> depth [[texture(0)]],
+                                      texture2d<float, access::read> normal [[texture(1)]],
+                                      texture2d<float, access::read> surface [[texture(2)]],
+                                      texture2d<float, access::read> stencil [[texture(3)]],
+                                      texture2d<half, access::write> out [[texture(4)]],
+                                      texture2d<float, access::read_write> dist [[texture(5)]],
+                                      texture2d<half, access::read> src [[texture(8)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+  rt_reflect_rough(depth, normal, surface, stencil, p, src, out, dist, gid);
+}
+
 // The reflections over a target (RtReflector::EncodeView).
 kernel void rt_reflect_view_cs(texture2d<half, access::sample> refl [[texture(0)]],
                                texture2d<float, access::sample> dist [[texture(1)]],
@@ -1078,7 +1162,13 @@ bool RtReflectionParamsFor(const RtFrame& f, uint32_t w, uint32_t h, bool stored
   out->wrap = std::min(r.diffuse_wrap, 0.999f);
   out->exponent_scale = r.exponent_scale;
   out->blur_k = in.blur_k;
-  out->max_blur = kRtReflectionMaxBlur;
+  // Rough surfaces too, blurred (RECOMP_RT_REFL_ROUGH=0: only the sharp
+  // ones, the game's own reflection on the rest).
+  static const float max_blur = [] {
+    const char* e = std::getenv("RECOMP_RT_REFL_ROUGH");
+    return e && *e == '0' ? kRtReflectionMaxBlur : kRtReflectionRoughMaxBlur;
+  }();
+  out->max_blur = max_blur;
   out->max_distance = std::clamp(r.max_distance, 0.0f, kRtReflectionLongest);
   out->sky_distance = kRtReflectionSkyDistance;
   out->wet = in.wet;
@@ -1647,11 +1737,14 @@ std::unique_ptr<RtReflector> RtReflector::Make(id<MTLDevice> dev) {
   m->keep_pipe_ = plain(@"rt_reflect_keep_cs");
   m->fill_pipe_[0] = plain(@"rt_reflect_fill_color_cs");
   m->fill_pipe_[1] = plain(@"rt_reflect_fill_depth_cs");
+  m->rough_pipe_[0] = plain(@"rt_reflect_rough_color_cs");
+  m->rough_pipe_[1] = plain(@"rt_reflect_rough_depth_cs");
   m->args_pipe_ = plain(@"rt_reflect_args_cs");
   m->view_pipe_ = plain(@"rt_reflect_view_cs");
   bool ok = m->args_pipe_ && m->view_pipe_ && m->keep_pipe_;
   for (int k = 0; k < 2; k++)
-    ok = ok && m->classify_pipe_[k] && m->trace_pipe_[k] && m->table_[k] && m->fill_pipe_[k] && m->ssr_pipe_[k];
+    ok = ok && m->classify_pipe_[k] && m->trace_pipe_[k] && m->table_[k] && m->fill_pipe_[k] && m->ssr_pipe_[k] &&
+         m->rough_pipe_[k];
   if (!ok) {
     std::fprintf(stderr, "gfx: ray-traced reflections: %s\n",
                  err ? err.localizedDescription.UTF8String : "an intersection function table");
@@ -1849,6 +1942,29 @@ void RtReflector::Encode(id<MTLCommandBuffer> cmd, const RtFrame* f, id<MTLTextu
     [e endEncoding];
     trace("rt reflections trace after", of_c, args_c);
   }
+  // 6. Rough surfaces' reflections blurred by their lobe (a copy read).
+  if (q.max_blur > kRtReflectionMaxBlur) {
+    id<MTLTexture> src = RoughFor(out);
+    if (!src) return;
+    id<MTLBlitCommandEncoder> bl = [cmd blitCommandEncoder];
+    [bl copyFromTexture:out toTexture:src];
+    [bl endEncoding];
+    begin("rt reflections rough");
+    [e setComputePipelineState:rough_pipe_[k]];
+    [e setTexture:src atIndex:8];
+    [e dispatchThreads:MTLSizeMake(q.geo.size[0], q.geo.size[1], 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e endEncoding];
+  }
+}
+
+id<MTLTexture> RtReflector::RoughFor(id<MTLTexture> out) const {
+  // (Kept with the output: its copy for the rough pass.)
+  static char key;
+  id<MTLTexture> t = objc_getAssociatedObject(out, &key);
+  if (t && t.width == out.width && t.height == out.height) return t;
+  t = NewTexture(dev_, out.pixelFormat, uint32_t(out.width), uint32_t(out.height));
+  if (t) objc_setAssociatedObject(out, &key, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return t;
 }
 
 bool RtSsrParamsFor(const RtReflectionParams& p, const double prev_vp[16], const float prev_jitter[2],

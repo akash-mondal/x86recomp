@@ -8,7 +8,9 @@
 // 0.25 - 1/16, and less where the centre looks like noise (a high-pass
 // normalised by the local contrast: grain and shimmer, not edges).
 // Input in 0..1 and perceptual (after tonemapping, as 8-bit back buffers
-// hold it); HDR or linear values would sharpen wrongly.
+// hold it); HDR or linear values would sharpen wrongly. A float back
+// buffer's highlights above 1 (native HDR) are kept as they are: what of
+// the centre is above 1 is added back to the sharpened 0..1 part.
 //
 // Ported from FsrRcasF in ffx_fsr1.h (FSR 1, v1.20210629), with
 // FSR_RCAS_DENOISE, in 32-bit float. Changes: the inputs are clamped to
@@ -73,7 +75,7 @@ kernel void rcas_cs(texture2d<half, access::read> src [[texture(0)]],
   //    h
   const float3 b = saturate(float3(src.read(uint2(clamp(g + int2(0, -1), 0, last))).rgb));
   const float3 d = saturate(float3(src.read(uint2(clamp(g + int2(-1, 0), 0, last))).rgb));
-  const float3 e = saturate(float3(src.read(gid).rgb));
+  const float3 e_in = float3(src.read(gid).rgb), e = saturate(e_in);
   const float3 f = saturate(float3(src.read(uint2(clamp(g + int2(1, 0), 0, last))).rgb));
   const float3 h = saturate(float3(src.read(uint2(clamp(g + int2(0, 1), 0, last))).rgb));
   // Luma times 2, and the noise detection.
@@ -95,7 +97,7 @@ kernel void rcas_cs(texture2d<half, access::read> src [[texture(0)]],
   float lobe = max(-(0.25 - 1.0 / 16.0), min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0)) * con;
   lobe *= nz;
   const float3 o = (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0);
-  out.write(half4(half3(saturate(o)), 1.0h), gid);
+  out.write(half4(half3(saturate(o) + max(e_in - 1.0, 0.0)), 1.0h), gid);
 }
 )";
 

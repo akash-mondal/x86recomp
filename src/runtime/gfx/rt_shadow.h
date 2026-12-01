@@ -146,8 +146,10 @@ struct RtShadowParams {
   uint32_t frame;          // with a cone: the frame's number (each frame's rays go elsewhere in it)
   uint32_t normals;        // 1: the normals from Encode's normal texture (Encode sets it)
   float min_slope;         // kRtShadowMinSlope
+  float lamp_size;         // a local light's radius for soft shadows, metres (0: a point)
+  float pad[3];
 };
-static_assert(sizeof(RtShadowParams) == 160, "kRtShadowMsl's RtShadowParams");
+static_assert(sizeof(RtShadowParams) == 176, "kRtShadowMsl's RtShadowParams");
 
 // A game's cascaded shadow map (RayShadow::cascade_*), for the far
 // light's hybrid trace, as AMD's FidelityFX Hybrid Shadows classifies by

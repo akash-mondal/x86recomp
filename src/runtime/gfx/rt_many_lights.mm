@@ -122,8 +122,10 @@ uint rt_many_hash(uint x) {
 bool rt_many_seen(instance_acceleration_structure scene, RtShadowTable table, constant RtShadowParams& p, float3 q,
                   float3 n, float off, float gap, thread const RtManyLightGpu& l, const device RtMaterial* materials,
                   const device RtInfo* info, thread uint& traced, thread uint& blocked,
-                  device atomic_uint* dc = nullptr, bool centre = false) {
-  const float3 lpos = l.position.xyz;
+                  device atomic_uint* dc = nullptr, bool centre = false, uint sample_k = 0xFFFFFFFFu) {
+  const float3 lpos = sample_k == 0xFFFFFFFFu ? l.position.xyz
+                                             : rt_lamp_point(l.position.xyz, q, p.lamp_size, as_type<uint2>(q.xy * 64.0),
+                                                             p.frame, sample_k);
   const float3 lv = normalize(lpos - q);
   const float nl = dot(n, lv);
   if (!(nl >= 0.0)) return false;
@@ -177,6 +179,28 @@ bool rt_many_seen(instance_acceleration_structure scene, RtShadowTable table, co
   }
   return !b;
 }
+// The share of light l's ball (RtShadowParams::lamp_size) that point q
+// sees: kRtLampSamples rays across it (one straight at it for a point).
+float rt_many_vis(instance_acceleration_structure scene, RtShadowTable table, constant RtShadowParams& p, float3 q,
+                  float3 n, float off, float gap, thread const RtManyLightGpu& l, const device RtMaterial* materials,
+                  const device RtInfo* info, thread uint& traced, thread uint& blocked,
+                  device atomic_uint* dc = nullptr, bool centre = false) {
+  if (!(p.lamp_size > 0.0))
+    return rt_many_seen(scene, table, p, q, n, off, gap, l, materials, info, traced, blocked, dc, centre) ? 1.0 : 0.0;
+  uint seen = 0u;
+  for (uint k = 0u; k < kRtLampSamples; k++)
+    seen += rt_many_seen(scene, table, p, q, n, off, gap, l, materials, info, traced, blocked, k == 0u ? dc : nullptr,
+                         centre && k == 0u, k)
+                ? 1u
+                : 0u;
+  return float(seen) / float(kRtLampSamples);
+}
+// A light's visibility in a sample's word: its bit (seen at least half)
+// and 4 bits of how much (bits 24-27 the first light's, 28-31 the second's).
+uint rt_many_vis_bits(float v, uint bit, uint frac_shift) {
+  return (v >= 0.5 ? bit : 0u) | (uint(round(saturate(v) * 15.0)) << frac_shift);
+}
+float rt_many_vis_of(uint x, uint second) { return float((x >> (second != 0u ? 28u : 24u)) & 15u) / 15.0; }
 // Pixel c's geometric normal (as rt_shadow_ray's: from the depth of its
 // neighbours on its surface; else the G-buffer's), facing the camera.
 template <typename D>
@@ -295,11 +319,10 @@ void rt_many_trace(D t, texture2d<float, access::read> albedo, texture2d<float, 
     }
     if (n_list != 0u || (mp.empty & 1u) == 0u) {
       const RtManySurface s = rt_many_surface(q, gid, albedo, normal, surface, cls, mp);
-      // The strongest, and one of the rest in proportion to its light
-      // (weighted reservoir sampling; a light the strongest displaces joins
-      // the rest).
-      uint h = rt_many_hash(gid.x * 0x8da6b343u ^ gid.y * 0xd8163841u ^ mp.frame * 0x9e3779b9u);
-      float total = 0.0, best = 0.0, rest = 0.0;
+      // The strongest and the second strongest (not one of the rest at
+      // random: a choice changing every frame was the lamps' noise; a light
+      // the strongest displaces joins the rest).
+      float total = 0.0, best = 0.0, rest = 0.0, second = 0.0;
       uint b = 0xFFFFu, pick = 0xFFFFu;
       for (uint k = 0u; k < n_list; k++) {
         const RtManyLightGpu l = sh.lights[k];
@@ -315,8 +338,7 @@ void rt_many_trace(D t, texture2d<float, access::read> albedo, texture2d<float, 
           j = ob, w = obw;
         }
         rest += w;
-        h = h * 1664525u + 1013904223u;
-        if (float(h >> 8) * (1.0 / 16777216.0) * rest < w) pick = j;
+        if (w > second) second = w, pick = j;
       }
       if (b != 0xFFFFu) {
         const float3 n = rt_many_geometric(t, p, c, v, q, s.n_lo);
@@ -325,13 +347,13 @@ void rt_many_trace(D t, texture2d<float, access::read> albedo, texture2d<float, 
         const float gap = d * p.captured_gap;
         const RtManyLightGpu lb = sh.lights[b];
         const bool probe = (as_type<uint>(lb.pad) & 0x10000u) != 0u;
-        const bool s1 = rt_many_seen(scene, table, p, q, n, off, gap, lb, materials, info, traced, blocked,
+        const float s1 = rt_many_vis(scene, table, p, q, n, off, gap, lb, materials, info, traced, blocked,
                                      probe ? counts : nullptr, probe && all(tid == mp.blocks / 2u));
-        uint x = (uint(sh.ids[b]) + 1u) | (s1 ? 1u << 11 : 0u);
+        uint x = (uint(sh.ids[b]) + 1u) | rt_many_vis_bits(s1, 1u << 11, 24u);
         if (pick != 0xFFFFu && rest >= mp.rest_share * total) {
           const RtManyLightGpu lp = sh.lights[pick];
-          const bool s2 = rt_many_seen(scene, table, p, q, n, off, gap, lp, materials, info, traced, blocked);
-          x |= ((uint(sh.ids[pick]) + 1u) << 12) | (s2 ? 1u << 23 : 0u);
+          const float s2 = rt_many_vis(scene, table, p, q, n, off, gap, lp, materials, info, traced, blocked);
+          x |= ((uint(sh.ids[pick]) + 1u) << 12) | rt_many_vis_bits(s2, 1u << 23, 28u);
         }
         res.x = x;
       }
@@ -441,8 +463,8 @@ void rt_many_shade(D t, texture2d<float, access::read> albedo, texture2d<float, 
       }
       float vis_top = 0.0, vis_rest = 0.0;
       if (alike && (r[0].x & 0x7FFu) == want) {
-        vis_top = float((r[0].x >> 11) & 1u);
-        vis_rest = ((r[0].x >> 12) & 0x7FFu) != 0u ? float((r[0].x >> 23) & 1u) : vis_top;
+        vis_top = rt_many_vis_of(r[0].x, 0u);
+        vis_rest = ((r[0].x >> 12) & 0x7FFu) != 0u ? rt_many_vis_of(r[0].x, 1u) : vis_top;
       } else {
         const float3 ng = rt_many_geometric(t, p, int2(g), v, q, s.n_lo);
         float a1 = 0.0, w1 = 0.0, ar = 0.0, wr = 0.0;
@@ -450,7 +472,7 @@ void rt_many_shade(D t, texture2d<float, access::read> albedo, texture2d<float, 
           if (!have[k]) continue;
           const int2 at = b0 + int2((k & 1u) != 0u ? o.x : 0, (k & 2u) != 0u ? o.y : 0);
           const uint first_l = r[k].x & 0x7FFu, second_l = (r[k].x >> 12) & 0x7FFu;
-          const float v1 = float((r[k].x >> 11) & 1u), v2 = float((r[k].x >> 23) & 1u);
+          const float v1 = rt_many_vis_of(r[k].x, 0u), v2 = rt_many_vis_of(r[k].x, 1u);
           const uint2 sp = min(rt_light_sample(uint2(at), mp.frame, mp.stride, 2u), mp.size - 1u);
           const float3 dv = rt_point(p, int2(sp), rt_depth(t, sp)) - q;
           const float len = length(dv);
@@ -477,10 +499,7 @@ void rt_many_shade(D t, texture2d<float, access::read> albedo, texture2d<float, 
           const float3 world = p.eye.xyz + q;
           const float off = d * (p.offset_pixels * p.pixel + p.offset_view) + length(world) * p.offset_world;
           const RtManyLightGpu lb = sh.lights[b];
-          vis_top = vis_rest =
-              rt_many_seen(scene, table, p, q, ng, off, d * p.captured_gap, lb, materials, info, traced, blocked)
-                  ? 1.0
-                  : 0.0;
+          vis_top = vis_rest = rt_many_vis(scene, table, p, q, ng, off, d * p.captured_gap, lb, materials, info, traced, blocked);
         }
       }
       out = top * vis_top + (total - top) * vis_rest;
@@ -534,6 +553,75 @@ void rt_many_shade(D t, texture2d<float, access::read> albedo, texture2d<float, 
   }
 RT_MANY_SHADE(depth, RtManyDepthTex)
 RT_MANY_SHADE(color, RtManyColorTex)
+// The light kept over frames (RtManyLights::Encode, after the shading):
+// this frame's light `lit` (0 in a group whose flag is 0, its texels an
+// earlier frame's) blended over the last frames' `hist` where this pixel's
+// point was then (tp.to_prev: the camera-relative point to the last frame's
+// clip position), that history first clipped to the range of this frame's
+// 3 x 3 pixels around (mean +- 1.25 deviations: no light left trailing
+// where it moved away); where the point was off the last frame's screen,
+// this frame's alone. Into `acc`, read by the additions.
+struct RtManyTemporal {
+  float to_prev[16];  // columns: (q, 1) to the last frame's homogeneous clip position
+  float prev_jitter[2];
+  float blend;   // this frame's weight
+  uint valid;    // 0: no last frame (this frame's light alone)
+};
+half3 rt_many_cur(texture2d<half, access::read> lit, texture2d<uint, access::read> flags, constant RtManyParams& mp,
+                  uint2 c) {
+  if ((mp.empty & 1u) != 0u && flags.read(c / 16u).x == 0u) return half3(0.0h);
+  return lit.read(c).rgb;
+}
+template <typename D>
+void rt_many_temporal(D t, constant RtShadowParams& p, constant RtManyParams& mp, constant RtManyTemporal& tp,
+                      texture2d<half, access::read> lit, texture2d<uint, access::read> flags,
+                      texture2d<half, access::sample> hist, texture2d<half, access::write> acc, uint2 gid) {
+  if (gid.x >= mp.size[0] || gid.y >= mp.size[1]) return;
+  const float3 cur = float3(rt_many_cur(lit, flags, mp, gid));
+  const float v = rt_depth(t, gid);
+  if (tp.valid == 0u || rt_sky(p, v)) {
+    acc.write(half4(half3(cur), 0.0h), gid);
+    return;
+  }
+  float3 m1 = float3(0.0), m2 = float3(0.0);
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      const uint2 c = uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(mp.size[0] - 1, mp.size[1] - 1)));
+      const float3 o = float3(rt_many_cur(lit, flags, mp, c));
+      m1 += o, m2 += o * o;
+    }
+  m1 /= 9.0, m2 /= 9.0;
+  const float3 sd = sqrt(max(m2 - m1 * m1, 0.0));
+  const float3 q = rt_point(p, int2(gid), v);
+  const float4 h = float4(tp.to_prev[0], tp.to_prev[1], tp.to_prev[2], tp.to_prev[3]) * q.x +
+                   float4(tp.to_prev[4], tp.to_prev[5], tp.to_prev[6], tp.to_prev[7]) * q.y +
+                   float4(tp.to_prev[8], tp.to_prev[9], tp.to_prev[10], tp.to_prev[11]) * q.z +
+                   float4(tp.to_prev[12], tp.to_prev[13], tp.to_prev[14], tp.to_prev[15]);
+  float3 out = cur;
+  if (h.w > 1e-6) {
+    const float2 ndc = h.xy / h.w;
+    const float2 px = float2((ndc.x + 1.0) * 0.5 * float(mp.size[0]) + tp.prev_jitter[0],
+                             (1.0 - ndc.y) * 0.5 * float(mp.size[1]) + tp.prev_jitter[1]);
+    const float2 uv = (px + 0.5) / float2(mp.size[0], mp.size[1]);
+    if (all(uv >= 0.0) && all(uv <= 1.0)) {
+      constexpr sampler s(filter::linear, address::clamp_to_edge);
+      const float3 old = clamp(float3(hist.sample(s, uv).rgb), m1 - 1.25 * sd, m1 + 1.25 * sd);
+      out = mix(old, cur, tp.blend);
+    }
+  }
+  acc.write(half4(half3(max(out, 0.0)), 0.0h), gid);
+}
+#define RT_MANY_TEMPORAL(KIND, DEPTH)                                                                            \
+  kernel void rt_many_temporal_##KIND##_cs(                                                                      \
+      constant RtShadowParams& p [[buffer(1)]], constant RtManyParams& mp [[buffer(4)]],                         \
+      constant RtManyTemporal& tp [[buffer(11)]], DEPTH depth [[texture(0)]],                                    \
+      texture2d<half, access::read> lit [[texture(6)]], texture2d<uint, access::read> flags [[texture(7)]],      \
+      texture2d<half, access::sample> hist [[texture(8)]], texture2d<half, access::write> acc [[texture(9)]],    \
+      uint2 gid [[thread_position_in_grid]]) {                                                                   \
+    rt_many_temporal(depth, p, mp, tp, lit, flags, hist, acc, gid);                                              \
+  }
+RT_MANY_TEMPORAL(depth, RtManyDepthTex)
+RT_MANY_TEMPORAL(color, RtManyColorTex)
 // The light added into the target (a full-screen triangle).
 struct RtManyVsOut {
   float4 pos [[position]];
@@ -755,6 +843,19 @@ std::unique_ptr<RtManyLights> RtManyLights::Make(id<MTLDevice> dev, int empty) {
   if (m->trace_depth_pipe_) m->trace_color_pipe_ = tracing(@"rt_many_trace_color_cs", &m->trace_color_table_);
   if (m->trace_color_pipe_) m->shade_depth_pipe_ = tracing(@"rt_many_shade_depth_cs", &m->shade_depth_table_);
   if (m->shade_depth_pipe_) m->shade_color_pipe_ = tracing(@"rt_many_shade_color_cs", &m->shade_color_table_);
+  // The light kept over frames (RECOMP_RT_MANY_TEMPORAL=0: each frame's
+  // alone, as before).
+  if (const char* e = std::getenv("RECOMP_RT_MANY_TEMPORAL"); !(e && *e == '0')) {
+    auto plain = [&](NSString* name) -> id<MTLComputePipelineState> {
+      id<MTLFunction> fn = [m->lib_ newFunctionWithName:name];
+      return fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    };
+    m->temporal_depth_pipe_ = plain(@"rt_many_temporal_depth_cs");
+    m->temporal_color_pipe_ = plain(@"rt_many_temporal_color_cs");
+    if (!m->temporal_depth_pipe_ || !m->temporal_color_pipe_)
+      std::fprintf(stderr, "gfx: many lights' light over frames: %s\n",
+                   err ? err.localizedDescription.UTF8String : "no function");
+  }
   if (!m->shade_color_pipe_) {
     std::fprintf(stderr, "gfx: many lights' passes: %s\n", err ? err.localizedDescription.UTF8String : "no function");
     return nullptr;
@@ -809,7 +910,7 @@ void RtManyLights::EncodeAddPass(id<MTLCommandBuffer> cmd, id<MTLTexture> target
   // (lit_ and flags_ are one shading's: with empty_ neither is read
   // without the other.)
   id<MTLRenderPipelineState> pipe =
-      shaded_ && target && lit_ && (!empty_ || flags_) ? AddPipe(target.pixelFormat) : nil;
+      shaded_ && target && Shown() && (!empty_ || flags_) ? AddPipe(target.pixelFormat) : nil;
   if (!pipe) return;
   MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
   rp.colorAttachments[0].texture = target;
@@ -818,7 +919,7 @@ void RtManyLights::EncodeAddPass(id<MTLCommandBuffer> cmd, id<MTLTexture> target
   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTLRenderCommandEncoder> r = TimedRender(cmd, rp, "rt many lights add");
   [r setRenderPipelineState:pipe];
-  [r setFragmentTexture:lit_ atIndex:0];
+  [r setFragmentTexture:Shown() atIndex:0];
   if (empty_) [r setFragmentTexture:flags_ atIndex:kRtManyFlagsTexture];
   [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [r endEncoding];
@@ -826,7 +927,7 @@ void RtManyLights::EncodeAddPass(id<MTLCommandBuffer> cmd, id<MTLTexture> target
 
 bool RtManyLights::EncodeAddInto(id<MTLRenderCommandEncoder> e, const MTLPixelFormat colors[4], int targets,
                                  MTLPixelFormat depth, MTLPixelFormat stencil, NSUInteger samples) const {
-  if (!shaded_ || !e || !lit_ || (empty_ && !flags_) || targets < 1) return false;
+  if (!shaded_ || !e || !Shown() || (empty_ && !flags_) || targets < 1) return false;
   AddKey k{{colors[0], targets > 1 ? colors[1] : MTLPixelFormatInvalid, targets > 2 ? colors[2] : MTLPixelFormatInvalid,
             targets > 3 ? colors[3] : MTLPixelFormatInvalid},
            std::min(targets, 4),
@@ -836,7 +937,7 @@ bool RtManyLights::EncodeAddInto(id<MTLRenderCommandEncoder> e, const MTLPixelFo
   id<MTLRenderPipelineState> pipe = AddPipe(k);
   if (!pipe) return false;
   [e setRenderPipelineState:pipe];
-  [e setFragmentTexture:lit_ atIndex:0];
+  [e setFragmentTexture:Shown() atIndex:0];
   // (An index no draw of the caller's reads: nothing of its to bind again.)
   if (empty_) [e setFragmentTexture:flags_ atIndex:kRtManyFlagsTexture];
   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -969,7 +1070,103 @@ void RtManyLights::Encode(id<MTLCommandBuffer> cmd, int slot, const RtFrame* f, 
   [e dispatchThreadgroups:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:MTLSizeMake(kRtManyGroup, kRtManyGroup, 1)];
   [e endEncoding];
   shaded_ = true;
+  EncodeTemporal(cmd, q, mp, g.depth, depth_tex);
   if (!(parts & kNoAdd)) EncodeAddPass(cmd, target, level);
+}
+
+// kRtManyLightsMsl's RtManyTemporal.
+struct RtManyTemporal {
+  float to_prev[16];
+  float prev_jitter[2];
+  float blend;
+  uint32_t valid;
+};
+static_assert(sizeof(RtManyTemporal) == 80, "kRtManyLightsMsl's RtManyTemporal");
+
+// This frame's camera as a map from a world point (relative to its eye) to
+// its homogeneous clip position (the inverse of RtShadowParams' pixel to
+// point), false if it has none.
+static bool RtManyClipOf(const RtShadowParams& p, double out[16]) {
+  double a[16];
+  const float* cols[4] = {p.rx, p.ry, p.rv, p.rc};
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++) a[r * 4 + c] = cols[c][r];
+  double m[16];
+  for (int i = 0; i < 16; i++) m[i] = (i % 5 == 0) ? 1.0 : 0.0;
+  for (int c = 0; c < 4; c++) {  // Gauss-Jordan with partial pivoting
+    int piv = c;
+    for (int r = c + 1; r < 4; r++)
+      if (std::fabs(a[r * 4 + c]) > std::fabs(a[piv * 4 + c])) piv = r;
+    if (!(std::fabs(a[piv * 4 + c]) > 1e-12)) return false;
+    for (int k = 0; k < 4; k++) std::swap(a[c * 4 + k], a[piv * 4 + k]), std::swap(m[c * 4 + k], m[piv * 4 + k]);
+    const double d = a[c * 4 + c];
+    for (int k = 0; k < 4; k++) a[c * 4 + k] /= d, m[c * 4 + k] /= d;
+    for (int r = 0; r < 4; r++) {
+      if (r == c) continue;
+      const double f = a[r * 4 + c];
+      for (int k = 0; k < 4; k++) a[r * 4 + k] -= f * a[c * 4 + k], m[r * 4 + k] -= f * m[c * 4 + k];
+    }
+  }
+  std::memcpy(out, m, sizeof m);  // rows: (x, y, v, 1) from (q, 1), up to scale
+  return true;
+}
+
+void RtManyLights::EncodeTemporal(id<MTLCommandBuffer> cmd, const RtShadowParams& p, const RtManyParams& mp,
+                                  id<MTLTexture> depth, bool depth_tex) const {
+  shown_ = nil;
+  if (!temporal_depth_pipe_ || !temporal_color_pipe_ || !lit_) return;
+  const uint32_t w = uint32_t(lit_.width), h = uint32_t(lit_.height);
+  for (auto& t : acc_)
+    if (!t || t.width != w || t.height != h) {
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                    width:w
+                                                                                   height:h
+                                                                                mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      t = [dev_ newTextureWithDescriptor:td];
+      if (!t) return;
+      acc_ok_ = false;
+    }
+  double clip[16];
+  const bool have = RtManyClipOf(p, clip);
+  RtManyTemporal tp{};
+  tp.blend = 0.15f;
+  tp.valid = acc_ok_ && have && prev_clip_ok_ ? 1u : 0u;
+  if (tp.valid) {
+    // (q + eye - prev eye, 1) through the last frame's map; columns for the
+    // kernel.
+    const double de[3] = {double(p.eye[0]) - prev_eye_[0], double(p.eye[1]) - prev_eye_[1],
+                          double(p.eye[2]) - prev_eye_[2]};
+    for (int r = 0; r < 4; r++) {
+      for (int c = 0; c < 3; c++) tp.to_prev[c * 4 + r] = float(prev_clip_[r * 4 + c]);
+      tp.to_prev[12 + r] =
+          float(prev_clip_[r * 4 + 3] + prev_clip_[r * 4 + 0] * de[0] + prev_clip_[r * 4 + 1] * de[1] + prev_clip_[r * 4 + 2] * de[2]);
+    }
+    tp.prev_jitter[0] = prev_jitter_[0], tp.prev_jitter[1] = prev_jitter_[1];
+  }
+  // (The map's rows give (x, y, v, 1) up to scale: x / w and y / w are the
+  // clip position the kernel wants, its w the 4th row.)
+  id<MTLTexture> hist = acc_[acc_cur_], out = acc_[acc_cur_ ^ 1];
+  id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "rt many lights temporal");
+  [e setComputePipelineState:depth_tex ? temporal_depth_pipe_ : temporal_color_pipe_];
+  [e setBytes:&p length:sizeof p atIndex:1];
+  [e setBytes:&mp length:sizeof mp atIndex:4];
+  [e setBytes:&tp length:sizeof tp atIndex:11];
+  [e setTexture:depth atIndex:0];
+  [e setTexture:lit_ atIndex:6];
+  [e setTexture:flags_ ? flags_ : white_ atIndex:7];
+  [e setTexture:hist atIndex:8];
+  [e setTexture:out atIndex:9];
+  [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [e endEncoding];
+  acc_cur_ ^= 1;
+  acc_ok_ = true;
+  shown_ = out;
+  prev_clip_ok_ = have;
+  if (have) std::memcpy(prev_clip_, clip, sizeof clip);
+  for (int i = 0; i < 3; i++) prev_eye_[i] = p.eye[i];
+  prev_jitter_[0] = p.jitter[0], prev_jitter_[1] = p.jitter[1];
 }
 
 }  // namespace recomp::gfx

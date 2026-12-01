@@ -84,6 +84,7 @@
 #include "smaa_hlsl.h"
 #include "runtime/gfx/metal_new_target.h"
 #include "runtime/gfx/metal_prelude.h"
+#include "runtime/gfx/auto_hdr.h"
 #include "runtime/gfx/output_curve.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
@@ -321,6 +322,33 @@ fragment float4 quad_curve_fs(QuadOut in [[stage_in]], texture2d<float> tex [[te
   const float4 c = tex.sample(s, in.uv, level(r[2].x));
   return float4(output_curve(c.rgb, r[2].y, r[2].z), c.a);
 }
+// quad_curve_fs into an EDR target (auto_hdr.h): r[3] auto_hdr's p; r[2].w
+// what is lifted: 0 nothing, 1 what the scene's copy (texture 1) still
+// shows (not the HUD drawn over it), 2 all; 3, 4 and 5 the same for native
+// HDR's float frame (r[3] and r[4] native_hdr's p and q, no output curve:
+// it clips at 1).
+fragment float4 quad_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                            texture2d<float> scene [[texture(1)]], sampler s [[sampler(0)]],
+                            constant float4* r [[buffer(0)]]) {
+  const float4 c = tex.sample(s, in.uv, level(r[2].x));
+  const bool native = r[2].w >= 3.0;
+  const float lift = native ? r[2].w - 3.0 : r[2].w;
+  float world = lift == 2.0 ? 1.0 : 0.0;
+  if (lift == 1.0) {
+    const float3 d = abs(c.rgb - scene.sample(s, in.uv).rgb);
+    world = 1.0 - smoothstep(2.0 / 255.0, 8.0 / 255.0, max(d.r, max(d.g, d.b)));
+  }
+  if (native) return float4(native_hdr(c.rgb, r[3], r[4], world), 1.0);
+  return float4(auto_hdr(output_curve(c.rgb, r[2].y, r[2].z), r[3], world), 1.0);
+}
+// Premultiplied perceptual RGBA into an EDR target at SDR white: the
+// overlays are not lifted.
+fragment float4 quad_alpha_hdr_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                  sampler s [[sampler(0)]], constant float4* r [[buffer(0)]]) {
+  const float4 c = tex.sample(s, in.uv, level(r[2].x));
+  const float3 straight = c.a > 0.0 ? c.rgb / c.a : float3(0.0);
+  return float4(srgb_to_linear(straight) * c.a, c.a);
+}
 // A triangle over the whole target; uv 0..1 from the top left.
 struct TriOut { float4 pos [[position]]; float2 uv; };
 vertex TriOut tri_vs(uint vid [[vertex_id]]) {
@@ -479,6 +507,16 @@ fragment float4 fog_over_fs(TriOut in [[stage_in]], depth2d<float> depth [[textu
 constexpr uint32_t kClearVs = 0x80000001, kClearPs = 0x80000002;
 constexpr uint32_t kQuadVs = 0x80000003, kQuadPs = 0x80000004;
 constexpr uint32_t kQuadCurvePs = 0x80000005;
+constexpr uint32_t kQuadHdrPs = 0x80000006, kQuadAlphaHdrPs = 0x80000007;
+
+// Frame generation: what a frame's composite leaves for Show (MetalDevice::
+// FrameGenKeep): its composite kept (scene) and the one before (prev), the
+// camera's planes, field of view and aspect, the motion's scale.
+struct FgFrame {
+  bool ok = false, reset = true, reversed = false;
+  int scene = 0, prev = 0;
+  float near_plane = 0.1f, far_plane = 1000.0f, fov = 60.0f, aspect = 16.0f / 9.0f, mvx = 0, mvy = 0;
+};
 
 class MetalDevice final : public Device {
  public:
@@ -502,6 +540,25 @@ class MetalDevice final : public Device {
       layer_.device = dev_;
       layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
       layer_.framebufferOnly = YES;
+#if TARGET_OS_OSX
+      // RECOMP_HDR=1: an EDR layer, the frame's highlights lifted into the
+      // screen's headroom on the way to it (auto_hdr.h).
+      hdr_ = ParseAutoHdr();
+      hdr_native_ = hdr_.on && hdr_.native;
+      if (hdr_.on) {
+        layer_.pixelFormat = MTLPixelFormatRGBA16Float;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        layer_.colorspace = cs;
+        CGColorSpaceRelease(cs);
+        layer_.wantsExtendedDynamicRangeContent = YES;
+        if (hdr_native_)
+          std::fprintf(stderr, "gfx: native HDR: peak %.1f, paper white %.2f, SDR white at %.1f, knee %.2f\n", hdr_.peak,
+                       hdr_.white, hdr_.boost, hdr_.knee);
+        else
+          std::fprintf(stderr, "gfx: Auto HDR: peak %.1f, knee %.2f, saturation %.2f\n", hdr_.peak, hdr_.knee,
+                       hdr_.saturation);
+      }
+#endif
 #if TARGET_OS_IOS || TARGET_OS_TV
       // The launcher may have initialized Metal for cache inspection
       // before its final options were applied. Use the documented layer
@@ -549,7 +606,7 @@ class MetalDevice final : public Device {
       MakeSpareChunks(kSlots);
 
       NSError* err = nil;
-      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@((std::string(kOutputCurveMsl) + kInternalMsl + kRcasMsl).c_str())
+      id<MTLLibrary> lib = [dev_ newLibraryWithSource:@((std::string(kOutputCurveMsl) + kAutoHdrMsl + kInternalMsl + kRcasMsl).c_str())
                                                 options:nil
                                                   error:&err];
       if (!lib) FatalF("gfx: the device's own shaders: %s", err.localizedDescription.UTF8String);
@@ -570,6 +627,7 @@ class MetalDevice final : public Device {
       // back buffer's size only. RECOMP_RENDER_SCALE (0.25-1, default 1)
       // draws the scene smaller and upscales it (metalfx, metalfx-spatial
       // or bilinear).
+      if (const char* g = std::getenv("RECOMP_FRAME_GEN")) fg_on_ = *g == '1';
       if (const char* u = std::getenv("RECOMP_UPSCALER")) {
         if (!std::strcmp(u, "metalfx")) upscaler_ = Upscaler::MetalFX;
         else if (!std::strcmp(u, "taa")) upscaler_ = Upscaler::Taa;
@@ -622,7 +680,8 @@ class MetalDevice final : public Device {
                                                     : "bilinear filtering");
       for (auto [sid, name] : {std::pair{kClearVs, "clear_vs"}, {kClearPs, "clear_fs"},
                                {kQuadVs, "quad_vs"}, {kQuadPs, "quad_fs"},
-                               {kQuadCurvePs, "quad_curve_fs"}}) {
+                               {kQuadCurvePs, "quad_curve_fs"}, {kQuadHdrPs, "quad_hdr_fs"},
+                               {kQuadAlphaHdrPs, "quad_alpha_hdr_fs"}}) {
         Shader s;
         s.fn = [lib newFunctionWithName:@(name)];
         shaders_[sid] = s;
@@ -1127,8 +1186,8 @@ class MetalDevice final : public Device {
       // into the back buffer; the two trade places at Present, so alike.
       const MTLTextureUsage extra =
           Temporal() || upscaler_ == Upscaler::MetalFXSpatial ? MTLTextureUsageShaderWrite : 0;
-      backbuffer_ = NewTexture(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, w, h, 1, true, false, extra);
-      front_ = NewTexture(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, w, h, 1, true, false, extra);
+      backbuffer_ = NewTexture(MTLTextureType2D, ColorFormat(), w, h, 1, true, false, extra);
+      front_ = NewTexture(MTLTextureType2D, ColorFormat(), w, h, 1, true, false, extra);
       bb_w_ = w;
       bb_h_ = h;
 #if TARGET_OS_OSX
@@ -1139,7 +1198,7 @@ class MetalDevice final : public Device {
       for (id<MTLTexture> t : {backbuffer_, front_}) {
         Pass p{};
         p.color[0] = t;
-        p.fmt[0] = MTLPixelFormatBGRA8Unorm;
+        p.fmt[0] = ColorFormat();
         p.targets = 1;
         p.w = w;
         p.h = h;
@@ -1639,8 +1698,40 @@ class MetalDevice final : public Device {
       // Captured after FirstScene(), for the toast: the encode thread runs
       // later, when a later frame may already have set first_scene_.
       const bool scene = first_scene_;
+      // Auto HDR: the HUD told apart by the scene's copy; without TAA or an
+      // upscaler (off, SMAA: no composite) there is none, and all is lifted.
+      const int hdr_mode = (hdr_native_ ? 3 : 0) + (upscaler_ == Upscaler::Off || upscaler_ == Upscaler::Smaa ? 2
+                                                    : hdr_snap_                                                 ? 1
+                                                                                                                : 0);
+      hdr_snap_ = false;
+      // RECOMP_HDR_LOG=1 with native HDR, every 300th frame: how much of
+      // the frame is above SDR white (the game's highlights).
+      static const bool hdr_log = [] { const char* e = std::getenv("RECOMP_HDR_LOG"); return e && *e == '1'; }();
+      static int hdr_log_n = 0;
+      if (hdr_log && hdr_native_ && ++hdr_log_n % 300 == 0 && shown.pixelFormat == MTLPixelFormatRGBA16Float)
+        Rec([=, this] {
+          const NSUInteger w = shown.width, h = shown.height, row = w * 8;
+          id<MTLBuffer> buf = [dev_ newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+          id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+          [bl copyFromTexture:shown sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:row
+                   destinationBytesPerImage:row * h];
+          [bl endEncoding];
+          [cmd_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+            const __fp16* px = (const __fp16*)buf.contents;
+            float mx = 0;
+            size_t over = 0, over2 = 0, bright = 0;
+            for (size_t i = 0; i < size_t(w) * h; i++) {
+              const float m = std::max(float(px[i * 4]), std::max(float(px[i * 4 + 1]), float(px[i * 4 + 2])));
+              mx = std::max(mx, m), over += m > 1.0f, over2 += m > 1.5f, bright += m > 0.9f;
+            }
+            const double n = double(w) * h;
+            std::fprintf(stderr, "gfx: HDR frame: brightest %.2f, above 0.9 %.2f%%, above 1 %.3f%%, above 1.5 %.3f%%\n",
+                         mx, 100.0 * bright / n, 100.0 * over / n, 100.0 * over2 / n);
+          }];
+        });
       Rec([=, this] {
-        Show(shown, bw, bh, t_present, scene);
+        Show(shown, bw, bh, t_present, scene, hdr_mode);
         if (rec) RecordFrame(rec, shown, bw, bh, rec_mask, rec_frame, t_present);
       });
       // The frame's local lights are over with it (SetRtLights).
@@ -3212,7 +3303,7 @@ class MetalDevice final : public Device {
     if (low_color_ && low_color_.width == w && low_color_.height == h) return;
     if (low_color_) Keep(low_color_);
     MTLTextureDescriptor* td =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ColorFormat() width:w height:h mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     low_color_ = [dev_ newTextureWithDescriptor:td];
@@ -5496,6 +5587,91 @@ class MetalDevice final : public Device {
     [e endEncoding];
   }
 
+  // The frame interpolator for the scaler's input size to the back
+  // buffer's, bound to the scaler, and its textures: the two composites it
+  // reads and the frame it makes. False without it (macOS 26, a GPU that
+  // takes it, RECOMP_FRAME_GEN=1).
+  bool EnsureFrameGen() {
+    if (!fg_on_ || fg_failed_ || !scaler_) return false;
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      id<MTLFXFrameInterpolator> fi = fg_interp_;
+      if (fi && fi.inputWidth == scaler_.inputWidth && fi.inputHeight == scaler_.inputHeight &&
+          fi.outputWidth == NSUInteger(bb_w_) && fi.outputHeight == NSUInteger(bb_h_))
+        return true;
+      if (![MTLFXFrameInterpolatorDescriptor supportsDevice:dev_]) {
+        WarnF("gfx: frame generation: MetalFX's frame interpolator does not run on this GPU\n");
+        fg_failed_ = true;
+        return false;
+      }
+      MTLFXFrameInterpolatorDescriptor* d = [MTLFXFrameInterpolatorDescriptor new];
+      d.colorTextureFormat = ColorFormat();
+      d.outputTextureFormat = ColorFormat();
+      d.depthTextureFormat = MTLPixelFormatDepth32Float;
+      d.motionTextureFormat = MTLPixelFormatRG16Float;
+      d.uiTextureFormat = backbuffer_.pixelFormat;
+      d.inputWidth = scaler_.inputWidth;
+      d.inputHeight = scaler_.inputHeight;
+      d.outputWidth = NSUInteger(bb_w_);
+      d.outputHeight = NSUInteger(bb_h_);
+      d.scaler = scaler_;  // (bound: "higher combined performance")
+      fi = [d newFrameInterpolatorWithDevice:dev_];
+      if (!fi) {
+        d.scaler = nil;
+        fi = [d newFrameInterpolatorWithDevice:dev_];
+      }
+      if (!fi) {
+        WarnF("gfx: frame generation: no frame interpolator for %lux%lu -> %dx%d\n",
+              (unsigned long)scaler_.inputWidth, (unsigned long)scaler_.inputHeight, bb_w_, bb_h_);
+        fg_failed_ = true;
+        return false;
+      }
+      if ((fx_depth_.usage & fi.depthTextureUsage) != fi.depthTextureUsage ||
+          (motion_tex_.usage & fi.motionTextureUsage) != fi.motionTextureUsage ||
+          (front_.usage & fi.uiTextureUsage) != fi.uiTextureUsage ||
+          (backbuffer_.usage & fi.uiTextureUsage) != fi.uiTextureUsage) {
+        WarnF("gfx: frame generation: the scaler's or the swap chain's textures do not fit the interpolator\n");
+        fg_failed_ = true;
+        return false;
+      }
+      for (id o : {(id)fg_interp_, (id)fg_scene_[0], (id)fg_scene_[1], (id)fg_out_})
+        if (o) Keep(o);
+      fg_interp_ = fi;
+      auto tex = [&](MTLTextureUsage usage) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ColorFormat()
+                                                                                      width:NSUInteger(bb_w_)
+                                                                                     height:NSUInteger(bb_h_)
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        return [dev_ newTextureWithDescriptor:td];
+      };
+      for (auto& t : fg_scene_) t = tex(MTLTextureUsageShaderRead | fi.colorTextureUsage);
+      fg_out_ = tex(MTLTextureUsageShaderRead | fi.outputTextureUsage);
+      fg_have_[0] = fg_have_[1] = false;
+      std::fprintf(stderr, "gfx: frame generation: MetalFX frame interpolator %lux%lu -> %dx%d%s\n",
+                   (unsigned long)fi.inputWidth, (unsigned long)fi.inputHeight, bb_w_, bb_h_,
+                   d.scaler ? ", bound to the temporal scaler" : "");
+      return true;
+    }
+    fg_failed_ = true;
+    return false;
+  }
+
+  // At the composite (encoding thread): the composite before the HUD kept
+  // for the interpolator, and what Show needs of the frame.
+  void FrameGenKeep(__unsafe_unretained id<MTLTexture> back, FgFrame fg) {
+    const int n = fg_cur_ ^ 1;
+    id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+    [bl copyFromTexture:back toTexture:fg_scene_[n]];
+    [bl endEncoding];
+    fg.scene = n;
+    fg.prev = fg_cur_;
+    fg.reset = fg.reset || !fg_have_[fg_cur_];
+    fg_have_[n] = true;
+    fg_cur_ = n;
+    fg_frame_ = fg;
+  }
+
   // The upscaler for low_color_'s size to the back buffer's, and its
   // inputs' textures. False if MetalFX cannot (bilinear then). It writes
   // into the back buffer itself where that allows (made so for MetalFX),
@@ -5509,10 +5685,10 @@ class MetalDevice final : public Device {
       return true;
     if (@available(macOS 13.0, iOS 16.0, *)) {
       MTLFXTemporalScalerDescriptor* sd = [MTLFXTemporalScalerDescriptor new];
-      sd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+      sd.colorTextureFormat = ColorFormat();
       sd.depthTextureFormat = MTLPixelFormatDepth32Float;
       sd.motionTextureFormat = MTLPixelFormatRG16Float;
-      sd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+      sd.outputTextureFormat = ColorFormat();
       sd.inputWidth = iw;
       sd.inputHeight = ih;
       sd.outputWidth = NSUInteger(bb_w_);
@@ -5545,7 +5721,7 @@ class MetalDevice final : public Device {
       // Sharpened, MetalFX writes fx_out_ and RCAS reads it into the back
       // buffer.
       if (RcasActive(sharpness_) || (backbuffer_.usage & sc.outputTextureUsage) != sc.outputTextureUsage)
-        fx_out_ = tex(MTLPixelFormatBGRA8Unorm, NSUInteger(bb_w_), NSUInteger(bb_h_),
+        fx_out_ = tex(ColorFormat(), NSUInteger(bb_w_), NSUInteger(bb_h_),
                       MTLTextureUsageShaderRead | sc.outputTextureUsage);
       EnsureMotionPipe();
       fx_reset_ = true;
@@ -5584,8 +5760,8 @@ class MetalDevice final : public Device {
       return true;
     if (@available(macOS 13.0, iOS 16.0, *)) {
       MTLFXSpatialScalerDescriptor* sd = [MTLFXSpatialScalerDescriptor new];
-      sd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
-      sd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+      sd.colorTextureFormat = ColorFormat();
+      sd.outputTextureFormat = ColorFormat();
       sd.inputWidth = iw;
       sd.inputHeight = ih;
       sd.outputWidth = NSUInteger(bb_w_);
@@ -5602,13 +5778,13 @@ class MetalDevice final : public Device {
         if (o) Keep(o);
       spatial_ = sc;
       MTLTextureDescriptor* td =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:iw height:ih mipmapped:NO];
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ColorFormat() width:iw height:ih mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.colorTextureUsage;
       spatial_in_ = [dev_ newTextureWithDescriptor:td];
       spatial_out_ = nil;
       if (RcasActive(sharpness_) || (backbuffer_.usage & sc.outputTextureUsage) != sc.outputTextureUsage) {
-        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ColorFormat()
                                                                 width:NSUInteger(bb_w_)
                                                                height:NSUInteger(bb_h_)
                                                             mipmapped:NO];
@@ -5712,7 +5888,7 @@ void main() {
     if (!smaa_pipe_[0]) {
       smaa_pipe_[0] = SmaaPipeline(0, MTLPixelFormatRG8Unorm);
       smaa_pipe_[1] = SmaaPipeline(1, MTLPixelFormatRGBA8Unorm);
-      smaa_pipe_[2] = SmaaPipeline(2, MTLPixelFormatBGRA8Unorm);
+      smaa_pipe_[2] = SmaaPipeline(2, ColorFormat());
       // The edge pass sets 1 where it found edges (it discards elsewhere);
       // the weight pass runs only there.
       for (int i = 0; i < 2; i++) {
@@ -5826,6 +6002,10 @@ void main() {
     // TAA's composite is the back buffer itself.
     __unsafe_unretained id<MTLTexture> low = FullSizeScene() ? backbuffer_ : low_color_,
                                        back = backbuffer_;
+    // The fog over the scene at its own resolution, before the anti-aliasing
+    // and the upscale (which smooth its edges with the rest; over the
+    // upscaled frame, read with the scene's depth, its edges stepped).
+    FogOver(low);
     const int bw = bb_w_, bh = bb_h_;
     const int lw = int(low.width), lh = int(low.height);
     if (upscaler_ == Upscaler::Smaa) {
@@ -5908,6 +6088,22 @@ void main() {
       const float jx = jitter_[0] * jitter_sign_[0], jy = jitter_[1] * jitter_sign_[1];
       const float mvs = mv_sign_;
       const float con = RcasActive(sharpness_) ? RcasConstant(sharpness_) : 0.0f;
+      FgFrame fg;
+      const bool frame_gen = EnsureFrameGen();
+      if (frame_gen) {
+        fg.ok = true, fg.reset = reset, fg.reversed = reversed;
+        fg.mvx = mvs * float(lw), fg.mvy = mvs * float(lh);
+        double n = 0, f = 0;
+        if (NearFar(vp_cur_, &n, &f)) fg.near_plane = float(n), fg.far_plane = float(f);
+        // The projection's scales: the lengths of the matrix's x and y
+        // columns (its rotation keeps them).
+        auto col = [&](int c) {
+          return std::sqrt(vp_cur_[c] * vp_cur_[c] + vp_cur_[4 + c] * vp_cur_[4 + c] + vp_cur_[8 + c] * vp_cur_[8 + c]);
+        };
+        const double sx = col(0), sy = col(1);
+        if (sy > 1e-6) fg.fov = float(2.0 * std::atan(1.0 / sy) * 180.0 / M_PI);
+        fg.aspect = sx > 1e-6 && sy > 1e-6 ? float(sy / sx) : float(bw) / float(bh);
+      }
       Rec([=, this] {
         // Motion, and the depth MetalFX takes, in one pass.
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -5936,11 +6132,16 @@ void main() {
         sc.reset = reset;
         [sc encodeToCommandBuffer:cmd_];
         TimedMarkerAfter(cmd_, "metalfx upscale", out, gp_scratch_);
-        if (out == back) return;
-        if (con > 0.0f) return EncodeSharpen(out, back, con);
-        id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
-        [bl copyFromTexture:out toTexture:back];
-        [bl endEncoding];
+        if (out != back) {
+          if (con > 0.0f) {
+            EncodeSharpen(out, back, con);
+          } else {
+            id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+            [bl copyFromTexture:out toTexture:back];
+            [bl endEncoding];
+          }
+        }
+        if (frame_gen) FrameGenKeep(back, fg);
       });
     } else if (upscaler_ == Upscaler::MetalFXSpatial && EnsureSpatial()) {
       // SMAA at the internal resolution, then the spatial upscale.
@@ -5966,12 +6167,15 @@ void main() {
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "composite quad");
-        DrawQuad(e, MTLPixelFormatBGRA8Unorm, low, 0, float(lw), float(lh), {0, 0, lw, lh}, float(bw),
+        DrawQuad(e, ColorFormat(), low, 0, float(lw), float(lh), {0, 0, lw, lh}, float(bw),
                  float(bh), {0, 0, bw, bh}, true);
         [e endEncoding];
       });
     }
-    FogOver();
+    if (hdr_.on) {
+      hdr_snap_ = true;
+      Rec([=, this] { HdrSnapshot(back); });
+    }
     BindTarget();  // the back buffer itself now
   }
 
@@ -5980,12 +6184,12 @@ void main() {
   // history stays without it), before the HUD. A draw blended into the back
   // buffer: its colour times the transmittance, plus the scattered light
   // (fog_over_fs).
-  void FogOver() {
+  void FogOver(id<MTLTexture> target) {
     const bool traced = fog_frame_;
     fog_frame_ = false;
     double hn = 0, hf = 0;
     if (!traced || !fog_ || fog_over_failed_ || !scene_depth_ || !HaveCamera() || !NearFar(vp_cur_, &hn, &hf)) return;
-    __unsafe_unretained id<MTLTexture> back = backbuffer_;
+    __unsafe_unretained id<MTLTexture> back = target;
     if (!fog_over_pipe_) {
       MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
       pd.vertexFunction = [internal_lib_ newFunctionWithName:@"tri_vs"];
@@ -7288,6 +7492,13 @@ void main() {
       if (!freed_by_display) dispatch_semaphore_signal(sem);
     }];
     [cmd_ commit];
+    for (const FgPresent& fp : fg_presents_) {
+      id<MTLCommandBuffer> pb = [queue_ commandBuffer];
+      if (fp.min_duration > 0) [pb presentDrawable:fp.drawable afterMinimumDuration:fp.min_duration];
+      else [pb presentDrawable:fp.drawable];
+      [pb commit];
+    }
+    fg_presents_.clear();
     pass_no_ = 0;
     last_cb_ = cmd_;
     cmd_ = nil;
@@ -8793,13 +9004,68 @@ void main() {
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   }
 
+  // Auto HDR's peak for this present, within the screen's headroom at the
+  // time.
+  float HdrPeak() const { return std::clamp(edr_smooth_, 1.0f, hdr_.peak); }
+
+  // On the encoding thread: the back buffer's scene as composited, kept
+  // for quad_hdr_fs to tell the HUD drawn over it.
+  void HdrSnapshot(id<MTLTexture> back) {
+    if (!hdr_scene_ || hdr_scene_.width != back.width || hdr_scene_.height != back.height ||
+        hdr_scene_.pixelFormat != back.pixelFormat) {
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:back.pixelFormat
+                                                                                   width:back.width
+                                                                                  height:back.height
+                                                                               mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead;
+      td.storageMode = MTLStorageModePrivate;
+      hdr_scene_ = [dev_ newTextureWithDescriptor:td];
+    }
+    id<MTLBlitCommandEncoder> bl = [cmd_ blitCommandEncoder];
+    [bl copyFromTexture:back toTexture:hdr_scene_];
+    [bl endEncoding];
+  }
+
+  // DrawQuad of the finished frame into the EDR drawable (auto_hdr.h).
+  void DrawHdrQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float sw, float sh, const Rect& sr,
+                   float dw, float dh, const Rect& dr, bool linear, const OutputCurve& curve, int mode) {
+    if ((mode == 1 || mode == 4) && (!hdr_scene_ || hdr_scene_.width != src.width || hdr_scene_.height != src.height))
+      mode = mode == 4 ? 3 : 0;
+    PipeKey k;
+    std::memset(&k, 0, sizeof k);
+    k.vs = kQuadVs;
+    k.ps = kQuadHdrPs;
+    k.color[0] = uint16_t(MTLPixelFormatRGBA16Float);
+    k.src = k.src_a = uint8_t(MTLBlendFactorOne);
+    k.dst = k.dst_a = uint8_t(MTLBlendFactorZero);
+    k.mask[0] = MTLColorWriteMaskAll;
+    [e setRenderPipelineState:Pipeline(k)];
+    const bool native = mode >= 3;
+    const float r[20] = {float(dr.left) / dw * 2 - 1,  1 - float(dr.top) / dh * 2,
+                         float(dr.right) / dw * 2 - 1, 1 - float(dr.bottom) / dh * 2,
+                         float(sr.left) / sw,          float(sr.top) / sh,
+                         float(sr.right) / sw,         float(sr.bottom) / sh,
+                         0,                            curve.ShaderMode(),
+                         curve.exponent,               float(mode),
+                         HdrPeak(),                    native ? hdr_.white : 1,
+                         native ? 0.8f : hdr_.knee,    hdr_.saturation,
+                         hdr_.boost,                   hdr_.knee,
+                         0,                            0};
+    [e setVertexBytes:r length:sizeof r atIndex:0];
+    [e setFragmentBytes:r length:sizeof r atIndex:0];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentTexture:mode == 1 || mode == 4 ? hdr_scene_ : src atIndex:1];
+    [e setFragmentSamplerState:quad_sampler_[linear ? 1 : 0] atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  }
+
   // Premultiplied RGBA on top of the frame (the achievement toast).
   void DrawAlphaQuad(id<MTLRenderCommandEncoder> e, id<MTLTexture> src, float dw, float dh, const Rect& dr) {
     PipeKey k;
     std::memset(&k, 0, sizeof k);
     k.vs = kQuadVs;
-    k.ps = kQuadPs;
-    k.color[0] = uint16_t(MTLPixelFormatBGRA8Unorm);
+    k.ps = hdr_.on ? kQuadAlphaHdrPs : kQuadPs;
+    k.color[0] = uint16_t(layer_.pixelFormat);
     k.blend = 1;
     k.src = k.src_a = uint8_t(MTLBlendFactorOne);
     k.dst = k.dst_a = uint8_t(MTLBlendFactorOneMinusSourceAlpha);
@@ -8859,8 +9125,69 @@ void main() {
   // while the window cannot be seen.
   // t_present: when the game called Present (CACurrentMediaTime), for the
   // latency from that call to the display (0: not measured).
+  // hdr_mode: Auto HDR's (quad_hdr_fs's r[2].w), -1 the last frame's.
   void Show(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present = 0,
-            bool scene = false) {
+            bool scene = false, int hdr_mode = -1) {
+    // The game's frames' interval (between its Present calls, not this
+    // thread's, which the pacing below holds back), smoothed: the pacing's.
+    const double now = t_present > 0 ? t_present : CACurrentMediaTime();
+    const double dt = fg_last_show_ > 0 ? std::clamp(now - fg_last_show_, 1.0 / 480.0, 0.25) : fg_dt_;
+    fg_last_show_ = now;
+    fg_dt_ += (std::clamp(dt, 1.0 / 240.0, 1.0 / 20.0) - fg_dt_) * 0.1;
+    const FgFrame fg = fg_frame_;
+    fg_frame_.ok = false;
+    if (!fg.ok || !scene) {
+      // No composite this frame (menus, loading): the next one starts over.
+      if (fg_on_) fg_have_[0] = fg_have_[1] = false;
+      return ShowImage(front, bw, bh, t_present, scene, hdr_mode, true, 0);
+    }
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      // The frame between the last and this one, made from their
+      // composites and this frame's motion and depth, the HUD taken from
+      // this frame (its composite, then the HUD over it) and put over it.
+      id<MTLFXFrameInterpolator> fi = fg_interp_;
+      fi.colorTexture = fg_scene_[fg.scene];
+      fi.prevColorTexture = fg_scene_[fg.prev];
+      fi.depthTexture = fx_depth_;
+      fi.motionTexture = motion_tex_;
+      fi.uiTexture = front;
+      fi.uiTextureComposited = YES;
+      fi.outputTexture = fg_out_;
+      fi.motionVectorScaleX = fg.mvx;
+      fi.motionVectorScaleY = fg.mvy;
+      fi.depthReversed = fg.reversed;
+      fi.deltaTime = float(dt);
+      fi.nearPlane = fg.near_plane;
+      fi.farPlane = fg.far_plane;
+      fi.fieldOfView = fg.fov;
+      fi.aspectRatio = fg.aspect;
+      fi.jitterOffsetX = 0;  // the composites are the scaler's output, steady
+      fi.jitterOffsetY = 0;
+      fi.shouldResetHistory = fg.reset;
+      [fi encodeToCommandBuffer:cmd_];
+      TimedMarkerAfter(cmd_, "frame interpolation", fg_out_, gp_scratch_);
+      // Paced: the made frame first, the game's own a little under half the
+      // game's frame interval after it (31/64, as Apple's sample), in whole
+      // refreshes of the display rounded down (at least one): a present
+      // waits for the refresh after its minimum, so a wait rounded up would
+      // make the two take longer than the game's frame, hold the game back,
+      // the interval grow and the wait with it (18 fps measured at 144 Hz).
+      const double tick = MinFrameDuration();
+      const double half = std::max(1.0, std::floor(fg_dt_ * (31.0 / 64.0) / tick)) * tick * 0.95;
+      if (!fg.reset) {
+        fg_made_++;
+        ShowImage(fg_out_, bw, bh, 0, scene, hdr_mode, false, 0);
+      }
+      return ShowImage(front, bw, bh, t_present, scene, hdr_mode, true, fg.reset ? 0 : half);
+    }
+    ShowImage(front, bw, bh, t_present, scene, hdr_mode, true, 0);
+  }
+
+  // One image to the screen: `real` the game's own (its latency counted);
+  // min_duration > 0: shown at least that long after the one before.
+  void ShowImage(__unsafe_unretained id<MTLTexture> front, int bw, int bh, double t_present, bool scene,
+                 int hdr_mode, bool real, double min_duration) {
+    if (hdr_mode >= 0) hdr_mode_ = hdr_mode;
     // (The frame log has an "s" line for every image handed here, shown or
     // not: a frame that got no drawable is written as dropped, 0, so that a
     // reader counting them stays in step with the "p" lines when the window
@@ -8904,8 +9231,35 @@ void main() {
     id<MTLRenderCommandEncoder> e = TimedRender(cmd_, rp, "show");
     const Rect r = FitRect(bw, bh, pw, ph);
     const bool same = r.right - r.left == bw && r.bottom - r.top == bh;
-    DrawQuad(e, MTLPixelFormatBGRA8Unorm, front, 0, float(bw), float(bh), {0, 0, bw, bh},
-             float(pw), float(ph), r, !same, output_curve_);
+#if TARGET_OS_OSX
+    if (hdr_.on && edr_presents_-- <= 0) {
+      // The headroom follows the brightness and the screen the window is on.
+      edr_presents_ = 60;
+      NSView* view = (__bridge NSView*)view_;
+      std::atomic<float>* headroom = &edr_headroom_;
+      static const bool log = [] { const char* e = std::getenv("RECOMP_HDR_LOG"); return e && *e == '1'; }();
+      const float used = HdrPeak();
+      dispatch_async(dispatch_get_main_queue(), ^{
+        NSScreen* scr = view.window.screen ?: NSScreen.mainScreen;
+        headroom->store(float(scr.maximumExtendedDynamicRangeColorComponentValue), std::memory_order_relaxed);
+        // RECOMP_HDR_LOG=1: the headroom the screen gives now, its most,
+        // and the peak the frame was shown with.
+        if (log)
+          std::fprintf(stderr, "gfx: HDR headroom %.2f (at most %.2f), peak used %.2f\n",
+                       scr.maximumExtendedDynamicRangeColorComponentValue,
+                       scr.maximumPotentialExtendedDynamicRangeColorComponentValue, double(used));
+      });
+    }
+#endif
+    if (hdr_.on) {
+      // A quarter-second's easing at 60 fps toward the headroom read last.
+      edr_smooth_ += (edr_headroom_.load(std::memory_order_relaxed) - edr_smooth_) * 0.07f;
+      DrawHdrQuad(e, front, float(bw), float(bh), {0, 0, bw, bh}, float(pw), float(ph), r, !same, output_curve_,
+                  hdr_mode_);
+    } else {
+      DrawQuad(e, MTLPixelFormatBGRA8Unorm, front, 0, float(bw), float(bh), {0, 0, bw, bh},
+               float(pw), float(ph), r, !same, output_curve_);
+    }
     int lw = 0, lh = 0;
     SDL_GetWindowSize(window_, &lw, &lh);
     const float scale = lw > 0 ? std::max(1.f, float(pw) / float(lw)) : 1.f;
@@ -8924,13 +9278,20 @@ void main() {
       if (t <= 0) return;  // dropped
       std::lock_guard<std::mutex> l(*mu);
       shown->push_back(t);
-      if (t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
+      if (real && t_present > 0 && t > t_present) latency->push_back((t - t_present) * 1e3);
     }];
     // With vsync, shown no sooner than one refresh of the fastest rate
     // after the last: a variable-refresh display (ProMotion, Adaptive-Sync
     // set to Variable) then shows each frame when it is ready instead of
     // on a fixed 120 Hz grid (an 85 fps game shown 8.3 or 16.7 ms apart).
-    if (vsync_ && !link_on_)
+    if (fg_on_ && fg_interp_) {
+      // Frame generation: each image presented from a command buffer of its
+      // own after the frame's (EncodeEndFrame), as Apple's sample does: two
+      // presents of one command buffer were shown four refreshes apart.
+      fg_presents_.push_back({drawable, min_duration > 0 ? min_duration : vsync_ ? MinFrameDuration() : 0});
+    } else if (min_duration > 0)
+      [cmd_ presentDrawable:drawable afterMinimumDuration:min_duration];
+    else if (vsync_ && !link_on_)
       [cmd_ presentDrawable:drawable afterMinimumDuration:MinFrameDuration()];
     else
       [cmd_ presentDrawable:drawable];
@@ -9614,10 +9975,49 @@ void main() {
   bool spatial_failed_ = false;
   bool scaler_failed_ = false, fx_reset_ = true;
   id<MTLTexture> motion_tex_ = nil, fx_depth_ = nil, fx_out_ = nil;
+  // Frame generation (RECOMP_FRAME_GEN=1, experimental, off: on a 144 Hz
+  // Adaptive-Sync display the frames reached the screen at most 48 times a
+  // second, the game's halved with two each; macOS 26, with MetalFX's temporal
+  // scaler, which it is bound to): MetalFX's frame interpolator makes a
+  // frame between each two the game draws, from their composites before
+  // the HUD (fg_scene_, kept at the composite), the scaler's camera motion
+  // and depth, and the frame with its HUD (the HUD taken from it and put
+  // over the made frame); shown first, the game's own frame half a frame
+  // later (Show).
+  bool fg_on_ = false, fg_failed_ = false;
+  id fg_interp_ = nil;  // id<MTLFXFrameInterpolator>
+  id<MTLTexture> fg_scene_[2] = {nil, nil}, fg_out_ = nil;
+  bool fg_have_[2] = {false, false};
+  int fg_cur_ = 0;
+  // Native HDR (auto_hdr.h): the back buffer, the upscalers' and frame
+  // generation's colour, and the composite's targets in 16-bit float.
+  bool hdr_native_ = false;
+  MTLPixelFormat ColorFormat() const { return hdr_native_ ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm; }
+  FgFrame fg_frame_;  // what this frame's composite left for Show (both on the encoding thread)
+  struct FgPresent {
+    id<CAMetalDrawable> drawable;
+    double min_duration;
+  };
+  std::vector<FgPresent> fg_presents_;  // Show's, presented after the frame's command buffer
+  double fg_last_show_ = 0, fg_dt_ = 1.0 / 60.0;  // the game's frames' interval (smoothed)
+  uint64_t fg_made_ = 0;                           // frames made (for the log)
   id<MTLRenderPipelineState> motion_pipe_ = nil;
   id<MTLComputePipelineState> taa_pipe_ = nil, rcas_pipe_ = nil;  // EnsureTaa; EnsureSharpen
   float sharpness_ = 0.5f;  // RECOMP_SHARPNESS
   OutputCurve output_curve_;  // RECOMP_OUTPUT_CURVE
+  AutoHdr hdr_;               // RECOMP_HDR
+  // The screen's EDR headroom (1: none), read on the main thread every
+  // second or so, and the presents since; the encoding thread's smoothed
+  // value of it.
+  std::atomic<float> edr_headroom_{1.0f};
+  int edr_presents_ = 0;
+  float edr_smooth_ = 1.0f;
+  // The scene as composited, before the HUD (HdrSnapshot), and whether this
+  // frame has one (the recording thread's); the mode of the last shown
+  // frame (quad_hdr_fs's r[2].w, the encoding thread's).
+  id<MTLTexture> hdr_scene_ = nil;
+  bool hdr_snap_ = false;
+  int hdr_mode_ = 0;
   // The volumetric fog (RtFog), its look, whether a frame has traced it.
   std::unique_ptr<RtFog> fog_;
   RtFogLook fog_look_;
